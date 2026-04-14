@@ -33,14 +33,49 @@ import numpy as np
 import robosuite.utils.transform_utils as T
 import tqdm
 from libero.libero import benchmark
+from libero.libero import get_libero_path
+from libero.libero.envs import OffScreenRenderEnv
 
-from experiments.robot.libero.libero_utils import (
-    get_libero_dummy_action,
-    get_libero_env,
-)
+# from experiments.robot.libero.libero_utils import (
+#     get_libero_dummy_action,
+#     get_libero_env,
+# )
 
+def get_libero_dummy_action(model_family: str):
+    """Get dummy/no-op action, used to roll out the simulation while the robot does nothing."""
+    return [0, 0, 0, 0, 0, 0, -1]
+
+def get_libero_env(task, model_family, resolution=256):
+    """Initializes and returns the LIBERO environment, along with the task description."""
+    task_description = task.language
+    task_bddl_file = os.path.join(get_libero_path("bddl_files"), task.problem_folder, task.bddl_file)
+    env_args = {"bddl_file_name": task_bddl_file, "camera_heights": resolution, "camera_widths": resolution}
+    env = OffScreenRenderEnv(**env_args)
+    env.seed(0)  # IMPORTANT: seed seems to affect object positions even when using fixed initial state
+    return env, task_description
 
 IMAGE_RESOLUTION = 256
+
+
+def get_intrinsic(fov_deg, height, width):
+    """Compute camera intrinsic matrix K from vertical field of view (degrees)."""
+    fov_rad = np.deg2rad(fov_deg)
+    fy = (height / 2) / np.tan(fov_rad / 2)
+    fx = fy  # square pixels assumed
+    cx = width / 2.0
+    cy = height / 2.0
+    return np.array([
+        [fx,  0, cx],
+        [ 0, fy, cy],
+        [ 0,  0,  1],
+    ], dtype=np.float64)
+    
+
+def get_T(pos, mat):
+    T_mat = np.eye(4)
+    T_mat[:3, :3] = mat
+    T_mat[:3,  3] = pos
+    return T_mat
 
 
 def is_noop(action, prev_action=None, threshold=1e-4):
@@ -72,10 +107,15 @@ def main(args):
     print(f"Regenerating {args.libero_task_suite} dataset!")
 
     # Create target directory
+    # if os.path.isdir(args.libero_target_dir):
+    #     user_input = input(f"Target directory already exists at path: {args.libero_target_dir}\nEnter 'y' to overwrite the directory, or anything else to exit: ")
+    #     if user_input != 'y':
+    #         exit()
+    import shutil
     if os.path.isdir(args.libero_target_dir):
-        user_input = input(f"Target directory already exists at path: {args.libero_target_dir}\nEnter 'y' to overwrite the directory, or anything else to exit: ")
-        if user_input != 'y':
-            exit()
+        print(f"Target directory exists. Overwriting: {args.libero_target_dir}")
+        shutil.rmtree(args.libero_target_dir)
+
     os.makedirs(args.libero_target_dir, exist_ok=True)
 
     # Prepare JSON file to record success/false and initial states per episode
@@ -99,6 +139,15 @@ def main(args):
         # Get task in suite
         task = task_suite.get_task(task_id)
         env, task_description = get_libero_env(task, "llava", resolution=IMAGE_RESOLUTION)
+
+        # Compute camera IDs and intrinsics once (constant for the whole task)
+        agent_cam_id = env.sim.model.camera_name2id("agentview")
+        wrist_cam_id = env.sim.model.camera_name2id("robot0_eye_in_hand")
+
+        agent_fov = env.sim.model.cam_fovy[agent_cam_id]
+        wrist_fov = env.sim.model.cam_fovy[wrist_cam_id]
+        agent_K = get_intrinsic(agent_fov, IMAGE_RESOLUTION, IMAGE_RESOLUTION)
+        wrist_K = get_intrinsic(wrist_fov, IMAGE_RESOLUTION, IMAGE_RESOLUTION)
 
         # Get dataset for task
         orig_data_path = os.path.join(args.libero_raw_data_dir, f"{task.name}_demo.hdf5")
@@ -132,7 +181,11 @@ def main(args):
             robot_states = []
             agentview_images = []
             eye_in_hand_images = []
-
+            agent_cam_pos = []
+            wrist_cam_pos = []
+            agent_cam_int = []
+            wrist_cam_int = []
+            
             # Replay original demo actions in environment and record observations
             for _, action in enumerate(orig_actions):
                 # Skip transitions with no-op actions
@@ -172,6 +225,17 @@ def main(args):
                 agentview_images.append(obs["agentview_image"])
                 eye_in_hand_images.append(obs["robot0_eye_in_hand_image"])
 
+                agent_pos = env.sim.data.cam_xpos[agent_cam_id].copy()
+                agent_mat = env.sim.data.cam_xmat[agent_cam_id].reshape(3, 3).copy()
+                agent_cam_pos.append(get_T(agent_pos, agent_mat))
+
+                wrist_pos = env.sim.data.cam_xpos[wrist_cam_id].copy()
+                wrist_mat = env.sim.data.cam_xmat[wrist_cam_id].reshape(3, 3).copy()
+                wrist_cam_pos.append(get_T(wrist_pos, wrist_mat))
+
+                agent_cam_intrinsics.append(agent_K)
+                wrist_cam_intrinsics.append(wrist_K)
+
                 # Execute demo action in environment
                 obs, reward, done, info = env.step(action.tolist())
 
@@ -192,6 +256,10 @@ def main(args):
                 obs_grp.create_dataset("ee_ori", data=np.stack(ee_states, axis=0)[:, 3:])
                 obs_grp.create_dataset("agentview_rgb", data=np.stack(agentview_images, axis=0))
                 obs_grp.create_dataset("eye_in_hand_rgb", data=np.stack(eye_in_hand_images, axis=0))
+                obs_grp.create_dataset("agentview_extrinsics", data=np.stack(agent_cam_pos))
+                obs_grp.create_dataset("eye_in_hand_extrinsics", data=np.stack(wrist_cam_pos))
+                obs_grp.create_dataset("agentview_intrinsics", data=np.stack(agent_cam_intrinsics))
+                obs_grp.create_dataset("eye_in_hand_intrinsics", data=np.stack(wrist_cam_intrinsics))
                 ep_data_grp.create_dataset("actions", data=actions)
                 ep_data_grp.create_dataset("states", data=np.stack(states))
                 ep_data_grp.create_dataset("robot_states", data=np.stack(robot_states, axis=0))
