@@ -183,8 +183,8 @@ def main(args):
             eye_in_hand_images = []
             agent_cam_pos = []
             wrist_cam_pos = []
-            agent_cam_int = []
-            wrist_cam_int = []
+            agent_cam_intrinsics = []
+            wrist_cam_intrinsics = []
             
             # Replay original demo actions in environment and record observations
             for _, action in enumerate(orig_actions):
